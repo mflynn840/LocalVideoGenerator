@@ -7,10 +7,11 @@ interface VideoLibraryProps {
   videos: VideoRecord[];
   models: VideoModel[];
   onRetry: (id: string) => void;
+  onCancel: (id: string) => void;
   onRemove: (id: string) => void;
 }
 
-export function VideoLibrary({ videos, models, onRetry, onRemove }: VideoLibraryProps) {
+export function VideoLibrary({ videos, models, onRetry, onCancel, onRemove }: VideoLibraryProps) {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"all" | VideoStatus>("all");
   const filtered = useMemo(() => videos.filter((video) => {
@@ -34,6 +35,8 @@ export function VideoLibrary({ videos, models, onRetry, onRemove }: VideoLibrary
             <option value="all">All statuses</option>
             <option value="queued">Queued</option>
             <option value="processing">Processing</option>
+            <option value="cancelling">Cancelling</option>
+            <option value="cancelled">Cancelled</option>
             <option value="completed">Completed</option>
             <option value="failed">Failed</option>
           </select>
@@ -41,7 +44,7 @@ export function VideoLibrary({ videos, models, onRetry, onRemove }: VideoLibrary
       )}
       {filtered.length ? (
         <div className="library-grid">
-          {filtered.map((video) => <VideoCard key={video.id} video={video} models={models} onRetry={onRetry} onRemove={onRemove} />)}
+          {filtered.map((video) => <VideoCard key={video.id} video={video} models={models} onRetry={onRetry} onCancel={onCancel} onRemove={onRemove} />)}
         </div>
       ) : (
         <div className="library-empty">{videos.length ? "No videos match those filters." : "Your saved videos will appear here."}</div>

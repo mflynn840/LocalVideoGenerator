@@ -46,41 +46,63 @@ def run_job(job: dict) -> None:
     output_name = f"{job['id']}.mp4"
     output_path = settings.media_dir / "outputs" / output_name
     try:
-        from app.generation import generate_video
+        from app.generation import GenerationCancelled, generate_video
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         def update_progress(progress: int) -> None:
             with SessionLocal.begin() as session:
-                session.execute(
-                    update(Video)
-                    .where(Video.id == job["id"], Video.status == "processing")
-                    .values(progress=progress)
-                )
+                video = session.get(Video, job["id"])
+                if video is None or video.status != "processing":
+                    raise GenerationCancelled
+                video.progress = progress
 
         generate_video(job, output_path, update_progress)
-    except Exception as exc:
-        logger.exception("Generation failed for job %s", job["id"])
+    except GenerationCancelled:
+        logger.info("Generation cancelled for job %s", job["id"])
         with SessionLocal.begin() as session:
             session.execute(
                 update(Video)
-                .where(Video.id == job["id"])
-                .values(status="failed", error_message=str(exc)[:1000], completed_at=datetime.now(timezone.utc))
+                .where(Video.id == job["id"], Video.status == "cancelling")
+                .values(status="cancelled", completed_at=datetime.now(timezone.utc), error_message=None)
             )
         output_path.unlink(missing_ok=True)
         return
+    except Exception as exc:
+        logger.exception("Generation failed for job %s", job["id"])
+        with SessionLocal.begin() as session:
+            video = session.get(Video, job["id"])
+            if video is not None and video.status == "cancelling":
+                video.status = "cancelled"
+                video.error_message = None
+                video.completed_at = datetime.now(timezone.utc)
+            elif video is not None and video.status == "processing":
+                video.status = "failed"
+                video.error_message = str(exc)[:1000]
+                video.completed_at = datetime.now(timezone.utc)
+        output_path.unlink(missing_ok=True)
+        error_text = str(exc).lower()
+        if "cuda" in error_text and "out of memory" in error_text:
+            logger.error("Exiting worker after CUDA OOM so Docker can reset its CUDA context.")
+            raise SystemExit(1) from exc
+        return
+    cancelled = False
     with SessionLocal.begin() as session:
-        session.execute(
-            update(Video)
-            .where(Video.id == job["id"])
-            .values(
-                status="completed",
-                output_path=f"outputs/{output_name}",
-                error_message=None,
-                completed_at=datetime.now(timezone.utc),
-                progress=100,
-            )
-        )
+        video = session.get(Video, job["id"])
+        if video is not None and video.status == "cancelling":
+            video.status = "cancelled"
+            video.completed_at = datetime.now(timezone.utc)
+            cancelled = True
+        elif video is not None and video.status == "processing":
+            video.status = "completed"
+            video.output_path = f"outputs/{output_name}"
+            video.error_message = None
+            video.completed_at = datetime.now(timezone.utc)
+            video.progress = 100
+    if cancelled:
+        output_path.unlink(missing_ok=True)
+        logger.info("Generation cancelled for job %s", job["id"])
+        return
     logger.info("Generation completed for job %s", job["id"])
 
 
@@ -89,6 +111,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop_worker)
     initialize_database()
     with SessionLocal.begin() as session:
+        session.execute(
+            update(Video)
+            .where(Video.status == "cancelling")
+            .values(status="cancelled", completed_at=datetime.now(timezone.utc), error_message=None)
+        )
         session.execute(
             update(Video)
             .where(Video.status == "processing")

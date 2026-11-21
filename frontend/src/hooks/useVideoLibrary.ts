@@ -25,7 +25,7 @@ export function useVideoLibrary(enabled: boolean) {
     void refresh();
   }, [enabled, refresh]);
 
-  const hasActiveJobs = videos.some((video) => video.status === "queued" || video.status === "processing");
+  const hasActiveJobs = videos.some((video) => ["queued", "processing", "cancelling"].includes(video.status));
   useEffect(() => {
     if (!enabled || !hasActiveJobs) return;
     const timer = window.setInterval(() => void refresh(), 4000);
@@ -47,6 +47,13 @@ export function useVideoLibrary(enabled: boolean) {
     },
     [refresh],
   );
+  const cancel = useCallback(
+    async (videoId: string) => {
+      await videoService.cancel(videoId);
+      await refresh();
+    },
+    [refresh],
+  );
   const remove = useCallback(
     async (videoId: string) => {
       await videoService.remove(videoId);
@@ -55,5 +62,5 @@ export function useVideoLibrary(enabled: boolean) {
     [refresh],
   );
 
-  return { videos, error, refresh, create, retry, remove };
+  return { videos, error, refresh, create, retry, cancel, remove };
 }

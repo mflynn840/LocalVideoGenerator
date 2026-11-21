@@ -17,7 +17,8 @@ function App() {
   const library = useVideoLibrary(Boolean(session.user));
   const toast = useToast();
   const [generating, setGenerating] = useState(false);
-  const activeVideos = library.videos.filter((video) => video.status === "queued" || video.status === "processing").slice(0, 3);
+  const activeVideos = library.videos.filter((video) => ["queued", "processing", "cancelling"].includes(video.status)).slice(0, 3);
+  const queuedCount = library.videos.filter((video) => video.status === "queued").length;
 
   const login = async () => {
     try {
@@ -48,6 +49,14 @@ function App() {
       toast.show("Generation queued again.");
     } catch (error) {
       toast.show(error instanceof Error ? error.message : "Could not retry this video.");
+    }
+  };
+  const cancel = async (id: string) => {
+    try {
+      await library.cancel(id);
+      toast.show("Render cancellation requested.");
+    } catch (error) {
+      toast.show(error instanceof Error ? error.message : "Could not cancel this render.");
     }
   };
   const remove = async (id: string) => {
@@ -81,7 +90,8 @@ function App() {
               </div>
               {activeVideos.length ? (
                 <div className="video-list">
-                  {activeVideos.map((video) => <VideoCard key={video.id} compact video={video} models={models} onRetry={retry} onRemove={remove} />)}
+                  {queuedCount > 0 && <p className="model-hint">{queuedCount} render{queuedCount === 1 ? "" : "s"} queued; this GPU processes them one at a time.</p>}
+                  {activeVideos.map((video) => <VideoCard key={video.id} compact video={video} models={models} onRetry={retry} onCancel={cancel} onRemove={remove} />)}
                 </div>
               ) : (
                 <div className="empty-canvas">
@@ -99,10 +109,10 @@ function App() {
               <div className="note-icon">✳</div>
               <div><strong>Made for local creativity</strong><p>Open weights, no cloud rendering, no per-video fees. Your prompts and videos stay on this machine.</p></div>
             </section>
-            <div className="footnote">GENERATION CAN TAKE A FEW MINUTES <span>·</span> FIRST MODEL USE DOWNLOADS WEIGHTS</div>
+            <div className="footnote">GPU RENDERS RUN ONE AT A TIME <span>·</span> QUEUE MULTIPLE JOBS FROM THE FORM</div>
           </aside>
         </div>
-        <VideoLibrary videos={library.videos} models={models} onRetry={retry} onRemove={remove} />
+        <VideoLibrary videos={library.videos} models={models} onRetry={retry} onCancel={cancel} onRemove={remove} />
         <footer className="footer"><span>LOCAL VIDEO STUDIO</span><span>Open source · Runs on your hardware</span></footer>
       </div>
       <Toast message={toast.message} onDismiss={toast.dismiss} />

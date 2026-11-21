@@ -52,11 +52,18 @@ def test_guest_login_and_model_catalog(client):
     assert response.status_code == 200
     models = response.json()["models"]
     assert any(model["id"] == "wan-t2v-1.3b" and model["default"] for model in models)
+    assert any(model["id"] == "wan-ti2v-5b" and model["quality_tier"] == "medium" for model in models)
+    assert any(
+        model["id"] == "wan-ti2v-5b-i2v" and model["task"] == "image-to-video"
+        for model in models
+    )
+    assert any(model["id"] == "wan-t2v-14b" and model["quality_tier"] == "good" for model in models)
     assert any(
         model["id"] == "wan-t2v-14b" and model["resolutions"] == ["480p", "720p"]
         for model in models
     )
     assert any(model["id"] == "wan-i2v-14b" and model["task"] == "image-to-video" for model in models)
+    assert any(model["id"] == "wan-vace-1.3b" and model["task"] == "video-to-video" for model in models)
 
 
 def test_create_text_video_persists_owner_and_settings(client):
@@ -84,6 +91,7 @@ def test_create_text_video_persists_owner_and_settings(client):
         "seed": 42,
         "duration": 3,
         "num_frames": 49,
+        "fps": 16,
         "width": 480,
         "height": 832,
         "aspect_ratio": "portrait",
@@ -153,16 +161,117 @@ def test_720p_video_settings_are_persisted(client):
     assert response.status_code == 202
     settings = response.json()["settings"]
     assert settings == {
-        "steps": 30,
+        "steps": 20,
         "guidance_scale": 5.0,
         "seed": settings["seed"],
         "duration": 3,
         "num_frames": 49,
+        "fps": 16,
         "width": 1280,
         "height": 720,
         "aspect_ratio": "landscape",
         "resolution": "720p",
     }
+
+
+@pytest.mark.parametrize(
+    ("duration", "expected_frames"),
+    [(8, 129), (10, 161), (20, 321), (30, 481), (60, 961), (120, 1921), (180, 2881), (300, 4801)],
+)
+def test_long_single_pass_durations_are_persisted(client, duration, expected_frames):
+    guest_client(client)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "A bright paper kite drifts over a calm meadow.",
+            "model_id": "wan-t2v-1.3b",
+            "duration": str(duration),
+            "steps": "10",
+        },
+    )
+    assert response.status_code == 202
+    settings = response.json()["settings"]
+    assert settings["duration"] == duration
+    assert settings["num_frames"] == expected_frames
+
+
+def test_multiple_video_requests_are_queued_independently(client):
+    guest_client(client)
+    created = [
+        client.post(
+            "/api/videos",
+            data={"prompt": prompt, "model_id": "wan-t2v-1.3b", "duration": "3"},
+        ).json()
+        for prompt in ("A kite above a hill.", "A boat crossing a lake.")
+    ]
+
+    assert all(video["status"] == "queued" for video in created)
+    queued_ids = {
+        video["id"]
+        for video in client.get("/api/videos").json()["videos"]
+        if video["status"] == "queued"
+    }
+    assert {video["id"] for video in created} <= queued_ids
+
+
+def test_queued_video_can_be_cancelled_and_requeued(client):
+    guest_client(client)
+    created = client.post(
+        "/api/videos",
+        data={"prompt": "A kite in a quiet sky.", "model_id": "wan-t2v-1.3b"},
+    ).json()
+
+    cancelled = client.post(f"/api/videos/{created['id']}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    queued_again = client.post(f"/api/videos/{created['id']}/retry")
+    assert queued_again.status_code == 200
+    assert queued_again.json()["status"] == "queued"
+
+
+def test_processing_video_enters_cancelling_state(client):
+    guest_client(client)
+    created = client.post(
+        "/api/videos",
+        data={"prompt": "A kite in a quiet sky.", "model_id": "wan-t2v-1.3b"},
+    ).json()
+    with client.app.state.test_session_factory.begin() as session:
+        session.get(Video, created["id"]).status = "processing"
+
+    response = client.post(f"/api/videos/{created['id']}/cancel")
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelling"
+    assert client.delete(f"/api/videos/{created['id']}").status_code == 409
+
+
+def test_worker_stops_at_next_progress_callback_when_cancelled(client, monkeypatch, tmp_path):
+    from app.config import settings
+    from app.worker import run_job
+
+    guest_client(client)
+    created = client.post(
+        "/api/videos",
+        data={"prompt": "A kite in a quiet sky.", "model_id": "wan-t2v-1.3b"},
+    ).json()
+    with client.app.state.test_session_factory.begin() as session:
+        session.get(Video, created["id"]).status = "processing"
+    monkeypatch.setattr("app.worker.SessionLocal", client.app.state.test_session_factory)
+    monkeypatch.setattr("app.worker.settings", replace(settings, media_dir=tmp_path))
+
+    def cancel_during_render(job, output_path, on_progress):
+        output_path.write_bytes(b"partial render")
+        with client.app.state.test_session_factory.begin() as session:
+            session.get(Video, job["id"]).status = "cancelling"
+        on_progress(10)
+
+    monkeypatch.setattr("app.generation.generate_video", cancel_during_render)
+    run_job({"id": created["id"], "model_id": "wan-t2v-1.3b"})
+
+    with client.app.state.test_session_factory() as session:
+        cancelled = session.get(Video, created["id"])
+        assert cancelled.status == "cancelled"
+        assert cancelled.error_message is None
+    assert not (tmp_path / "outputs" / f"{created['id']}.mp4").exists()
 
 
 def test_mp4_reference_can_be_queued_with_image_to_video_model(client, monkeypatch):
@@ -183,6 +292,120 @@ def test_mp4_reference_can_be_queued_with_image_to_video_model(client, monkeypat
     assert response.status_code == 202
     assert response.json()["input_type"] == "video"
     assert response.json()["settings"]["resolution"] == "720p"
+
+
+def test_ti2v_5b_supports_image_to_video_at_model_native_size_and_fps(client, monkeypatch):
+    async def accept_image_reference(_upload):
+        return "inputs/reference.png", "image"
+
+    guest_client(client)
+    monkeypatch.setattr("app.api.store_input", accept_image_reference)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "A cinematic animation of the subject.",
+            "model_id": "wan-ti2v-5b-i2v",
+            "resolution": "720p",
+        },
+        files={"input_file": ("reference.png", b"image data", "image/png")},
+    )
+
+    assert response.status_code == 202
+    settings = response.json()["settings"]
+    assert settings["fps"] == 24
+    assert settings["num_frames"] == 73
+    assert (settings["width"], settings["height"]) == (1280, 704)
+
+
+def test_ti2v_5b_supports_text_to_video_at_model_native_size_and_fps(client):
+    guest_client(client)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "A cinematic landscape with gentle movement.",
+            "model_id": "wan-ti2v-5b",
+            "resolution": "720p",
+        },
+    )
+
+    assert response.status_code == 202
+    settings = response.json()["settings"]
+    assert settings["fps"] == 24
+    assert settings["num_frames"] == 73
+    assert (settings["width"], settings["height"]) == (1280, 704)
+
+
+def test_video_edit_requires_a_video_reference(client):
+    guest_client(client)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "Make the clip look like watercolor animation.",
+            "prompt_mode": "video-edit",
+            "model_id": "wan-vace-1.3b",
+        },
+    )
+    assert response.status_code == 422
+    assert "source clip" in response.json()["detail"]
+
+
+def test_video_edit_mode_requires_vace_model(client):
+    guest_client(client)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "Make the clip look like watercolor animation.",
+            "prompt_mode": "video-edit",
+            "model_id": "wan-t2v-1.3b",
+        },
+    )
+    assert response.status_code == 422
+    assert "Wan VACE" in response.json()["detail"]
+
+
+def test_video_edit_queues_prompt_and_mp4_with_vace(client, monkeypatch):
+    async def accept_video_reference(upload):
+        assert upload.content_type == "video/mp4"
+        return "inputs/reference.mp4", "video"
+
+    guest_client(client)
+    monkeypatch.setattr("app.api.store_input", accept_video_reference)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "Turn this scene into a paper-cut animation.",
+            "source_prompt": "Turn this scene into a paper-cut animation.",
+            "prompt_mode": "video-edit",
+            "model_id": "wan-vace-1.3b",
+            "duration": "3",
+        },
+        files={"input_file": ("reference.mp4", b"video data", "video/mp4")},
+    )
+    assert response.status_code == 202
+    video = response.json()
+    assert video["model_id"] == "wan-vace-1.3b"
+    assert video["prompt_mode"] == "video-edit"
+    assert video["input_type"] == "video"
+    assert video["settings"]["num_frames"] == 49
+
+
+def test_video_edit_rejects_image_reference_before_storing_it(client, monkeypatch):
+    async def fail_if_stored(_upload):
+        pytest.fail("Image input must be rejected before it is stored.")
+
+    guest_client(client)
+    monkeypatch.setattr("app.api.store_input", fail_if_stored)
+    response = client.post(
+        "/api/videos",
+        data={
+            "prompt": "Turn this scene into a paper-cut animation.",
+            "prompt_mode": "video-edit",
+            "model_id": "wan-vace-1.3b",
+        },
+        files={"input_file": ("reference.png", b"image data", "image/png")},
+    )
+    assert response.status_code == 415
+    assert "source clip" in response.json()["detail"]
 
 
 def test_completed_video_has_inline_viewer_and_mp4_download(client, monkeypatch, tmp_path):
@@ -242,8 +465,9 @@ def test_failed_video_can_be_retried_and_removed(client):
         ({"prompt": "A forest", "model_id": "not-a-model"}, "Unknown video model"),
         ({"prompt": "A forest", "model_id": "wan-i2v-14b"}, "Add an image or short video reference"),
         ({"prompt": "A forest", "model_id": "wan-i2v-14b", "resolution": "720p"}, "supports these resolutions: 480p"),
+        ({"prompt": "Edit this clip", "model_id": "wan-vace-1.3b", "prompt_mode": "video-edit", "resolution": "720p"}, "supports these resolutions: 480p"),
         ({"prompt": "  ", "model_id": "wan-t2v-1.3b"}, "Write a prompt"),
-        ({"prompt": "A forest", "model_id": "wan-t2v-1.3b", "duration": "4"}, "Choose a 3- or 5-second"),
+        ({"prompt": "A forest", "model_id": "wan-t2v-1.3b", "duration": "4"}, "Choose a supported duration"),
     ],
 )
 def test_invalid_generation_requests_are_rejected(client, data, expected_detail):

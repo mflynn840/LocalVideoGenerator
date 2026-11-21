@@ -12,6 +12,9 @@ export const videoService = {
   create: (generation: GenerationRequest) => {
     const data = new FormData();
     data.set("prompt", generation.prompt);
+    data.set("source_prompt", generation.source_prompt);
+    data.set("prompt_mode", generation.prompt_mode);
+    data.set("script_text", generation.script_text);
     data.set("model_id", generation.model_id);
     data.set("negative_prompt", generation.negative_prompt);
     data.set("steps", String(generation.steps));
@@ -25,6 +28,8 @@ export const videoService = {
   },
   retry: (videoId: string) =>
     request<VideoRecord>(`/api/videos/${encodeURIComponent(videoId)}/retry`, { method: "POST" }),
+  cancel: (videoId: string) =>
+    request<VideoRecord>(`/api/videos/${encodeURIComponent(videoId)}/cancel`, { method: "POST" }),
   remove: (videoId: string) =>
     request<{ ok: boolean }>(`/api/videos/${encodeURIComponent(videoId)}`, { method: "DELETE" }),
 };

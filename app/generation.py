@@ -1,8 +1,11 @@
+import gc
 import json
 import logging
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from huggingface_hub import snapshot_download
 from PIL import Image
@@ -11,6 +14,13 @@ from app.catalog import get_model
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+_PIPELINE_CACHE_KEY: tuple[str, str] | None = None
+_PIPELINE_CACHE: Any | None = None
+
+
+class GenerationCancelled(Exception):
+    pass
 
 
 def local_model_path(model_id: str) -> Path:
@@ -49,6 +59,41 @@ def _image_condition(input_path: Path, input_type: str) -> Image.Image:
         frame_path.unlink(missing_ok=True)
 
 
+def _video_edit_condition(
+    input_path: Path,
+    width: int,
+    height: int,
+    num_frames: int,
+    fps: int = 16,
+) -> list[Image.Image]:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        frame_pattern = str(Path(temp_dir) / "frame-%04d.png")
+        duration_seconds = (num_frames - 1) / fps
+        filters = (
+            f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1,tpad=stop_mode=clone:stop_duration={duration_seconds:g}"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-i", str(input_path), "-vf", filters,
+                "-frames:v", str(num_frames), frame_pattern,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+        frame_paths = sorted(Path(temp_dir).glob("frame-*.png"))
+        if len(frame_paths) != num_frames:
+            raise RuntimeError(
+                f"Could not prepare the source video: expected {num_frames} frames, found {len(frame_paths)}."
+            )
+        frames = []
+        for frame_path in frame_paths:
+            with Image.open(frame_path) as frame:
+                frames.append(frame.convert("RGB"))
+        return frames
+
+
 def _configure_offload(pipe, model, resolution: str, torch) -> None:
     if model.offload_mode == "sequential":
         pipe.enable_sequential_cpu_offload()
@@ -65,24 +110,28 @@ def _configure_offload(pipe, model, resolution: str, torch) -> None:
         logger.info("Using GPU-resident inference for %s", model.id)
 
 
-def generate_video(
-    job: dict,
-    output_path: Path,
-    on_progress: Callable[[int], None] | None = None,
-) -> None:
-    import torch
-    from diffusers import AutoencoderKLWan, WanImageToVideoPipeline, WanPipeline
-    from diffusers.utils import export_to_video
+def _load_pipeline(model, path: Path, resolution: str, torch):
+    global _PIPELINE_CACHE, _PIPELINE_CACHE_KEY
 
-    model = get_model(job["model_id"])
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable inside the worker. Check NVIDIA Container Toolkit and Docker GPU access.")
+    cache_key = (model.id, resolution)
+    if _PIPELINE_CACHE_KEY == cache_key and _PIPELINE_CACHE is not None:
+        logger.info("Reusing loaded pipeline for %s", model.id)
+        return _PIPELINE_CACHE
 
-    path = ensure_model_downloaded(model.id)
-    dtype = torch.bfloat16
+    if _PIPELINE_CACHE is not None:
+        _PIPELINE_CACHE = None
+        _PIPELINE_CACHE_KEY = None
+        gc.collect()
+        try:
+            torch.cuda.empty_cache()
+        except RuntimeError:
+            logger.warning("Could not clear the CUDA cache while switching models.", exc_info=True)
+
+    from diffusers import AutoencoderKLWan, WanImageToVideoPipeline, WanPipeline, WanVACEPipeline
+
     if model.task == "text-to-video":
-        pipe = WanPipeline.from_pretrained(path, torch_dtype=dtype)
-    else:
+        pipe = WanPipeline.from_pretrained(path, torch_dtype=torch.bfloat16)
+    elif model.task == "image-to-video":
         vae = AutoencoderKLWan.from_pretrained(
             path,
             subfolder="vae",
@@ -91,12 +140,44 @@ def generate_video(
         pipe = WanImageToVideoPipeline.from_pretrained(
             path,
             vae=vae,
-            torch_dtype=dtype,
+            torch_dtype=torch.bfloat16,
         )
-    settings_json = json.loads(job["settings_json"])
-    _configure_offload(pipe, model, settings_json.get("resolution", "480p"), torch)
+    else:
+        vae = AutoencoderKLWan.from_pretrained(
+            path,
+            subfolder="vae",
+            torch_dtype=torch.float32,
+        )
+        pipe = WanVACEPipeline.from_pretrained(
+            path,
+            vae=vae,
+            torch_dtype=torch.bfloat16,
+        )
+
+    _configure_offload(pipe, model, resolution, torch)
     if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
         pipe.vae.enable_tiling()
+    _PIPELINE_CACHE_KEY = cache_key
+    _PIPELINE_CACHE = pipe
+    logger.info("Loaded pipeline for %s", model.id)
+    return pipe
+
+
+def generate_video(
+    job: dict,
+    output_path: Path,
+    on_progress: Callable[[int], None] | None = None,
+) -> None:
+    import torch
+    from diffusers.utils import export_to_video
+
+    model = get_model(job["model_id"])
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable inside the worker. Check NVIDIA Container Toolkit and Docker GPU access.")
+
+    path = ensure_model_downloaded(model.id)
+    settings_json = json.loads(job["settings_json"])
+    pipe = _load_pipeline(model, path, settings_json.get("resolution", "480p"), torch)
     generator = torch.Generator(device="cuda").manual_seed(settings_json["seed"])
     steps = settings_json["steps"]
     arguments = {
@@ -125,10 +206,29 @@ def generate_video(
             job["input_type"],
         )
         arguments["image"] = reference
+    elif model.task == "video-to-video":
+        if not job["input_path"] or job["input_type"] != "video":
+            raise ValueError("The VACE video-edit model requires an MP4, MOV, or WebM source clip.")
+        source_frames = _video_edit_condition(
+            settings.media_dir / job["input_path"],
+            settings_json["width"],
+            settings_json["height"],
+            settings_json["num_frames"],
+            settings_json.get("fps", 16),
+        )
+        arguments["video"] = source_frames
+        arguments["mask"] = [
+            Image.new("L", (settings_json["width"], settings_json["height"]), 255)
+            for _ in range(settings_json["num_frames"])
+        ]
 
     try:
         result = pipe(**arguments)
-        export_to_video(result.frames[0], str(output_path), fps=16)
+        export_to_video(result.frames[0], str(output_path), fps=settings_json.get("fps", 16))
     finally:
-        del pipe
-        torch.cuda.empty_cache()
+        if "result" in locals():
+            del result
+        try:
+            torch.cuda.empty_cache()
+        except RuntimeError:
+            logger.warning("Could not clear the CUDA cache after generation.", exc_info=True)

@@ -20,6 +20,7 @@ from app.schemas import (
     PromptExpansionRequest,
     PromptExpansionResponse,
     SessionUserResponse,
+    SUPPORTED_DURATIONS,
     VideoListResponse,
     VideoModelsResponse,
     VideoResponse,
@@ -136,10 +137,10 @@ async def create_video(
     prompt_mode: str = Form("direct"),
     script_text: str = Form("", max_length=5000),
     negative_prompt: str = Form("", max_length=1000),
-    steps: int = Form(30, ge=10, le=50),
+    steps: int = Form(20, ge=10, le=50),
     guidance_scale: float = Form(5.0, ge=1.0, le=10.0),
     seed: int = Form(-1, ge=-1, le=2_147_483_647),
-    duration: int = Form(5, ge=3, le=5),
+    duration: int = Form(3, ge=3, le=300),
     aspect_ratio: str = Form("landscape"),
     resolution: str = Form("480p"),
     input_file: UploadFile | None = File(None),
@@ -149,23 +150,33 @@ async def create_video(
     prompt = prompt.strip()
     if not prompt:
         raise HTTPException(422, "Write a prompt before generating.")
-    if prompt_mode not in {"direct", "idea", "story"}:
-        raise HTTPException(422, "Choose a direct prompt, idea, or story workflow.")
-    if prompt_mode != "direct" and (not source_prompt or not script_text.strip()):
+    if prompt_mode not in {"direct", "idea", "story", "video-edit"}:
+        raise HTTPException(422, "Choose a direct prompt, idea, story, or video-edit workflow.")
+    if prompt_mode in {"idea", "story"} and (not source_prompt or not script_text.strip()):
         raise HTTPException(422, "Prepare a video script before generating from an idea or story.")
     try:
         model = get_model(model_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if prompt_mode == "video-edit" and model.task != "video-to-video":
+        raise HTTPException(422, "Choose the Wan VACE video-edit model for this workflow.")
+    if model.task == "video-to-video" and prompt_mode != "video-edit":
+        raise HTTPException(422, "Choose the video-edit workflow for the Wan VACE model.")
     if resolution not in model.resolutions:
         supported = ", ".join(model.resolutions)
         raise HTTPException(422, f"The selected model supports these resolutions: {supported}.")
     if aspect_ratio not in {"landscape", "portrait"}:
         raise HTTPException(422, "Choose landscape or portrait aspect ratio.")
-    if duration not in {3, 5}:
-        raise HTTPException(422, "Choose a 3- or 5-second video.")
+    if duration not in SUPPORTED_DURATIONS:
+        choices = ", ".join(map(str, SUPPORTED_DURATIONS))
+        raise HTTPException(422, f"Choose a supported duration in seconds: {choices}.")
     if model.task == "image-to-video" and input_file is None:
         raise HTTPException(422, "Add an image or short video reference for this model.")
+    if model.task == "video-to-video":
+        if input_file is None:
+            raise HTTPException(422, "Add an MP4, MOV, or WebM source clip for video editing.")
+        if not (input_file.content_type or "").lower().startswith("video/"):
+            raise HTTPException(415, "The video-edit model requires an MP4, MOV, or WebM source clip.")
     if model.task == "text-to-video" and input_file is not None:
         raise HTTPException(422, "This model only supports text-to-video. Select the image-to-video model for a reference.")
 
@@ -176,12 +187,20 @@ async def create_video(
         if input_type not in {"image", "video"}:
             raise HTTPException(415, "Unsupported reference media.")
 
-    frames = 49 if duration == 3 else 81
+    frames = duration * model.fps + 1
     dimensions = {
         "480p": {"landscape": (832, 480), "portrait": (480, 832)},
         "720p": {"landscape": (1280, 720), "portrait": (720, 1280)},
     }
-    width, height = dimensions[resolution][aspect_ratio]
+    if model.base_dimensions is not None:
+        base_width, base_height = model.base_dimensions
+        width, height = (
+            (base_width, base_height)
+            if aspect_ratio == "landscape"
+            else (base_height, base_width)
+        )
+    else:
+        width, height = dimensions[resolution][aspect_ratio]
     actual_seed = secrets.randbelow(2_147_483_648) if seed == -1 else seed
     video = Video(
         id=str(uuid.uuid4()),
@@ -200,6 +219,7 @@ async def create_video(
                 "seed": actual_seed,
                 "duration": duration,
                 "num_frames": frames,
+                "fps": model.fps,
                 "width": width,
                 "height": height,
                 "aspect_ratio": aspect_ratio,
@@ -225,6 +245,27 @@ def get_video(
     video = db.get(Video, video_id)
     if video is None or video.user_id != user.id:
         raise HTTPException(404, "Video not found.")
+    return serialize_video(video)
+
+
+@router.post("/videos/{video_id}/cancel", response_model=VideoResponse)
+def cancel_video(
+    video_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+) -> dict:
+    video = db.get(Video, video_id)
+    if video is None or video.user_id != user.id:
+        raise HTTPException(404, "Video not found.")
+    if video.status == "queued":
+        video.status = "cancelled"
+        video.completed_at = utc_now()
+    elif video.status == "processing":
+        video.status = "cancelling"
+    elif video.status != "cancelling":
+        raise HTTPException(409, "Only queued or processing renders can be cancelled.")
+    db.commit()
+    db.refresh(video)
     return serialize_video(video)
 
 
@@ -271,8 +312,8 @@ def retry_video(
     video = db.get(Video, video_id)
     if video is None or video.user_id != user.id:
         raise HTTPException(404, "Video not found.")
-    if video.status != "failed":
-        raise HTTPException(409, "Only failed videos can be retried.")
+    if video.status not in {"failed", "cancelled"}:
+        raise HTTPException(409, "Only failed or cancelled videos can be queued again.")
     video.status = "queued"
     video.started_at = None
     video.completed_at = None
@@ -292,8 +333,8 @@ def delete_video(
     video = db.get(Video, video_id)
     if video is None or video.user_id != user.id:
         raise HTTPException(404, "Video not found.")
-    if video.status == "processing":
-        raise HTTPException(409, "A video cannot be removed while it is processing.")
+    if video.status in {"processing", "cancelling"}:
+        raise HTTPException(409, "A render cannot be removed while it is stopping or processing.")
     paths = [
         managed_media_path(video.input_path, "inputs"),
         managed_media_path(video.output_path, "outputs"),

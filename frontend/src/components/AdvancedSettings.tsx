@@ -1,14 +1,28 @@
-import type { GenerationRequest, VideoResolution } from "../types";
+import type { GenerationRequest, VideoDuration, VideoResolution } from "../types";
 
 type Settings = Pick<GenerationRequest, "duration" | "resolution" | "steps" | "guidance_scale" | "seed" | "negative_prompt">;
 
 interface AdvancedSettingsProps {
   value: Settings;
   resolutions: VideoResolution[];
+  fps: number;
   onChange: (next: Settings) => void;
 }
 
-export function AdvancedSettings({ value, resolutions, onChange }: AdvancedSettingsProps) {
+const durationOptions: { value: VideoDuration; label: string }[] = [
+  { value: 3, label: "~3 seconds" },
+  { value: 5, label: "~5 seconds" },
+  { value: 8, label: "~8 seconds" },
+  { value: 10, label: "~10 seconds" },
+  { value: 20, label: "~20 seconds · experimental" },
+  { value: 30, label: "~30 seconds · experimental" },
+  { value: 60, label: "~1 minute · experimental" },
+  { value: 120, label: "~2 minutes · experimental" },
+  { value: 180, label: "~3 minutes · experimental" },
+  { value: 300, label: "~5 minutes · experimental" },
+];
+
+export function AdvancedSettings({ value, resolutions, fps, onChange }: AdvancedSettingsProps) {
   const update = <K extends keyof Settings>(key: K, next: Settings[K]) => {
     onChange({ ...value, [key]: next });
   };
@@ -25,10 +39,21 @@ export function AdvancedSettings({ value, resolutions, onChange }: AdvancedSetti
         </div>
         <div className="field-block">
           <label className="field-label" htmlFor="duration">Duration</label>
-          <select id="duration" value={value.duration} onChange={(event) => update("duration", Number(event.target.value))}>
-            <option value={3}>~3 seconds</option>
-            <option value={5}>~5 seconds</option>
+          <select id="duration" value={value.duration} onChange={(event) => {
+            const selected = durationOptions.find((option) => String(option.value) === event.target.value);
+            if (selected) update("duration", selected.value);
+          }}>
+            {durationOptions.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
           </select>
+          {value.duration > 5 && (
+            <p className="model-hint" role="note">
+              {value.duration >= 120
+                ? `This single-pass render needs ${((value.duration * fps) + 1).toLocaleString()} frames at ${fps} fps; it is exceptionally demanding and likely to run out of memory or take hours on a 16 GB GPU.`
+                : "Single-pass long renders are experimental and may take a long time or fail with CUDA out of memory, especially on 16 GB GPUs."}
+            </p>
+          )}
         </div>
         <div className="field-block">
           <label className="field-label" htmlFor="steps">Quality steps <span>More detail, slower</span></label>

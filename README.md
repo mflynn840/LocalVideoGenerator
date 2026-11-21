@@ -1,27 +1,27 @@
 # Local Video Generator
 
-A private, local-first video studio. Write a direct video prompt, turn a rough idea or story into a short script with local Llama 3.2, choose an open-weight video model, adjust generation settings, and watch the result in your browser. Jobs and generated videos are saved in a persistent local library.
+A private, local-first video studio. Write a direct video prompt, turn a rough idea or story into a short script with local Llama 3.2, remix an MP4 with text using Wan VACE, choose an open-weight video model, adjust generation settings, and watch the result in your browser. Jobs and generated videos are saved in a persistent local library.
 
 The typed React frontend, FastAPI application, Ollama script writer, and generation worker run in Docker. Video inference uses your NVIDIA GPU through CUDA; the 3B script-writing model runs locally on CPU to avoid competing with diffusion for VRAM. Models, prompts, inputs, and outputs stay in local Docker volumes. The app binds to `127.0.0.1` and has a passwordless guest workspace for development on a trusted machine.
 
 ## What it does
 
-- **Text-to-video:** Wan 2.1 T2V 1.3B is the default for 16 GB GPUs and supports 480p and 720p. Its 480p output is generally more stable.
-- **Optional large models:** Wan 2.1 T2V 14B and I2V 14B checkpoints support higher-capacity generation. They are downloaded only when selected and use sequential CPU/RAM offload; generation will be much slower.
+- **Fast:** Wan 2.1 T2V 1.3B is the default and supports 480p/720p. Choose 3–60 seconds or experimental 2-, 3-, and 5-minute single-pass lengths; fast-start defaults are 3 seconds and 20 inference steps.
+- **Medium:** Wan 2.2 TI2V 5B supports text-to-video and image-to-video at its native 720p/24 fps size. It uses sequential CPU/RAM offload and downloads on first use.
+- **Good:** Wan 2.1 T2V/I2V 14B checkpoints provide higher-capacity generation. They use sequential CPU/RAM offload and can take a long time.
 - **Local script writing:** Llama 3.2 3B through Ollama can turn an idea or plot into a short-scene script and diffusion-ready prompt in the same click that queues video generation. Direct prompt/script mode bypasses the writer.
-- **Video references:** upload a short MP4, MOV, or WebM as an image-to-video reference. The worker extracts its first frame; this is reference-frame animation, not full clip-to-clip video transformation.
-- Prompt and negative prompt, 3- or 5-second output, landscape or portrait framing, 480p/720p resolution selection, inference steps, prompt guidance, and repeatable/random seed.
-- A persistent per-guest queue and searchable, filterable video library, with in-app MP4 playback, explicit MP4 downloads, live render progress/ETA, retry, and delete actions.
+- **Image-to-video references:** upload an image or short MP4, MOV, or WebM. Video input uses only its first frame to guide animation.
+- **Text-guided video editing:** select **Edit an MP4 with text** to use Wan 2.1 VACE 1.3B. It conditions on all frames up to the selected duration and regenerates the full clip from your edit instructions. This is a guided remix, not a timeline editor; the composition and details can change. VACE is optional and downloads on first use.
+- Prompt and negative prompt, 3/5/8/10/20/30/60-second or 2/3/5-minute output, landscape or portrait framing, 480p/720p resolution selection, inference steps, prompt guidance, and repeatable/random seed.
+- A persistent per-guest queue that accepts multiple renders and processes them one at a time, plus a searchable library with MP4 playback/download, live progress/ETA, retry, cancel, and delete actions.
 
-The model list is deliberately small and curated. Model licenses and memory needs can change by checkpoint; review each model card and license before use. The models are downloaded from Hugging Face when you install or select them.
-
-Wan 2.2 TI2V 5B is a newer unified text/image model, but its upstream Diffusers instructions currently require a development Diffusers build and at least 24 GB of GPU memory for single-GPU use. This stack targets a 16 GB RTX 5080, so it stays with the supported Wan 2.1 pipelines rather than promising a model that may not fit reliably.
+The model list is deliberately small and curated. Wan 2.2 TI2V-5B uses Diffusers 0.35.1, sequential CPU offload, and its native 1280×704/24 fps frame size. Upstream guidance calls for 24 GB VRAM without offload, so use on a 16 GB GPU is experimental and may still be slow or run out of memory; 64 GB system RAM is recommended. All optional models download from Hugging Face the first time they are selected; allow extra disk space and RAM. Model licenses and memory needs can change by checkpoint, so review each model card and license before use.
 
 ## Requirements
 
 - Linux with Docker Engine and Docker Compose v2.
 - NVIDIA GPU, current NVIDIA driver, and NVIDIA Container Toolkit configured for Docker. This project was set up for an RTX 5080 with 16 GB VRAM.
-- At least 16 GB system RAM; 32 GB or more is strongly recommended. 64 GB is recommended for the optional 14B models, which offload layer weights from GPU memory into system RAM.
+- At least 16 GB system RAM; 32 GB or more is strongly recommended. 64 GB is recommended for the 5B/14B options, which offload model weights from GPU memory into system RAM.
 - Internet access and disk space for the first image build and model downloads. The default 1.3B model and Llama 3.2 3B each need multiple GB; the optional 14B model needs substantially more storage.
 
 Docker Desktop / WSL2 users need GPU support enabled and the GPU visible to Docker. The install script checks CUDA from inside the worker container. It does not install Docker, NVIDIA drivers, or the container toolkit.
@@ -56,26 +56,31 @@ docker compose run --rm model-init python -m app.download_model --model wan-t2v-
 
 1. Sign in to the local guest workspace. It has no password by design.
 2. Choose a prompt workflow: enter a final prompt/script directly, describe an idea, or outline a plot. One click in idea/plot mode asks Llama 3.2 for a script, then queues video generation.
-3. Select a video model. Text-to-video works from a prompt alone; image-to-video accepts an image or a short MP4/MOV/WebM reference.
+3. Select a video model. Text-to-video works from a prompt alone; image-to-video accepts an image or short video reference. For text-guided clip editing, choose **Edit an MP4 with text** and upload an MP4, MOV, or WebM.
 4. Choose frame orientation and, under **Fine-tune your video**, resolution and generation settings.
 5. Generate. The preview and library show step progress and a live, approximate time-remaining estimate once rendering begins.
 6. Watch completed MP4s in the app, download them, retry failures, remove items, or search and filter the library. Your clips persist across container restarts.
 
-Prompt preparation makes a single short-scene script rather than a multi-shot film screenplay, because the current diffusion job generates one continuous 3- or 5-second clip. The video reference mode extracts only the first frame from an uploaded clip and uses it like an image prompt; it does not preserve the source video's motion or perform full video-to-video transfer.
+Prompt preparation makes a single-scene script rather than a multi-shot film screenplay. Image-to-video uses the first frame of a video reference. VACE video editing instead resamples the source to 16 fps and uses every frame as conditioning while generating a full-frame text-guided remix. VACE currently supports 480p output; it does not provide localized masks or preserve every source detail.
+
+Durations longer than 5 seconds are experimental single-pass generations. They require substantially more GPU memory and compute, can take a long time, and may fail with CUDA out-of-memory errors on a 16 GB GPU; 20–60 seconds are especially demanding. Two- to five-minute outputs require 1,921–7,201 frames depending on the selected model's 16/24 fps rate, and are likely to be impractically slow or exceed available memory. If a render fails, retry with a shorter duration, a lower resolution, or fewer inference steps. The app does not split long outputs into clips. Multiple queued jobs run sequentially on the single GPU. Cancelled queued jobs stop immediately; active jobs stop at the next diffusion-step callback.
 
 ## Models and performance
 
 | Role | Model / repository | Task | Guidance |
 |---|---|---|---|
 | Video · default | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Text-to-video, 480p/720p | Recommended for a 16 GB GPU; 480p is more stable |
+| Video · medium | `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | Text-to-video, native 720p/24 fps | Sequential CPU offload; 64 GB host RAM recommended |
+| Video · medium | `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | Image-to-video, native 720p/24 fps | Sequential CPU offload; 64 GB host RAM recommended |
 | Video · optional | `Wan-AI/Wan2.1-T2V-14B-Diffusers` | Text-to-video, 480p/720p | Sequential CPU offload; 64 GB host RAM recommended |
 | Video · optional | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | Image / video-first-frame reference to video, 480p | Sequential CPU offload; slow |
 | Video · optional | `Wan-AI/Wan2.1-I2V-14B-720P-Diffusers` | Image / video-first-frame reference to video, 720p | Sequential CPU offload; slow and memory intensive |
+| Video · optional | `Wan-AI/Wan2.1-VACE-1.3B-diffusers` | Text-guided full-frame video remix, 480p | Uses a short source clip; automatic model CPU offload when VRAM is tight |
 | Script writer | Ollama `llama3.2:3b` | Idea/plot to script and diffusion prompt | Runs locally on CPU; configurable with `OLLAMA_MODEL` |
 
-The 1.3B model uses GPU-resident inference when enough VRAM is free and automatically falls back to model CPU offload when memory is tight. The 14B models always use sequential layer offload into system RAM because their weights do not fit in 16 GB of VRAM. Offload trades memory for speed; 14B renders can take a long time. The ETA is calculated from live denoising-step progress and should be treated as an estimate.
+The 1.3B model uses GPU-resident inference only when there is enough free VRAM for both weights and inference workspace. Otherwise, Diffusers keeps the active denoiser on the GPU and offloads inactive components to system RAM, leaving more VRAM for attention and activations. On a 16 GB card this component offload is expected; it does not move denoising onto the CPU. The 14B models use slower sequential layer offload into system RAM. The ETA is calculated from live denoising-step progress and should be treated as an estimate.
 
-The default 1.3B checkpoint is installed by `install.sh`; optional 14B checkpoints are downloaded on first selection. The worker runs one generation at a time to avoid GPU contention. Uploaded videos are validated and only their first frame conditions the output; the app does not preserve source motion or perform full video-to-video transformation.
+The default 1.3B checkpoint is installed by `install.sh`; other checkpoints are downloaded on first selection. The worker keeps one pipeline cached between jobs for faster repeat renders and replaces it when a different model/resolution is selected. It runs one generation at a time to avoid GPU contention. Image-to-video uses only the first reference frame; VACE is the separate full-clip remix workflow and supports 480p only.
 
 ## Architecture
 
