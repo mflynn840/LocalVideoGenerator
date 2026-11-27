@@ -64,6 +64,40 @@ def test_guest_login_and_model_catalog(client):
     )
     assert any(model["id"] == "wan-i2v-14b" and model["task"] == "image-to-video" for model in models)
     assert any(model["id"] == "wan-vace-1.3b" and model["task"] == "video-to-video" for model in models)
+    assert any(
+        model["id"] == "ltx-video-2.5" and model["task"] == "text-to-video" for model in models
+    )
+    assert any(model["id"] == "minimax-h3" and model["task"] == "text-to-video" for model in models)
+
+
+def test_new_text_to_video_models_pass_api_validation(client):
+    guest_client(client)
+    for model_id in ("ltx-video-2.5", "minimax-h3"):
+        response = client.post(
+            "/api/videos",
+            data={
+                "prompt": "A cinematic landscape with gentle movement.",
+                "model_id": model_id,
+                "duration": "3",
+                "resolution": "480p",
+            },
+        )
+        assert response.status_code == 202, response.json()
+        video = response.json()
+        assert video["model_id"] == model_id
+        assert video["prompt_mode"] == "direct"
+        assert video["settings"] == {
+            "steps": 20,
+            "guidance_scale": 5.0,
+            "seed": video["settings"]["seed"],
+            "duration": 3,
+            "num_frames": 73,
+            "fps": 24,
+            "width": 832,
+            "height": 480,
+            "aspect_ratio": "landscape",
+            "resolution": "480p",
+        }
 
 
 def test_create_text_video_persists_owner_and_settings(client):

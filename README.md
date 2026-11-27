@@ -9,6 +9,7 @@ The typed React frontend, FastAPI application, Ollama script writer, and generat
 - **Fast:** Wan 2.1 T2V 1.3B is the default and supports 480p/720p. Choose 3–60 seconds or experimental 2-, 3-, and 5-minute single-pass lengths; fast-start defaults are 3 seconds and 20 inference steps.
 - **Medium:** Wan 2.2 TI2V 5B supports text-to-video and image-to-video at its native 720p/24 fps size. It uses sequential CPU/RAM offload and downloads on first use.
 - **Good:** Wan 2.1 T2V/I2V 14B checkpoints provide higher-capacity generation. They use sequential CPU/RAM offload and can take a long time.
+- **Additional open-weight options:** LTX-Video 2.5 (Lightricks) and MiniMax H3 (MiniMaxAI) are registered as text-to-video models at 480p/720p and 24 fps; they download on first use and work with the direct, idea, and story prompt workflows.
 - **Local script writing:** Llama 3.2 3B through Ollama can turn an idea or plot into a short-scene script and diffusion-ready prompt in the same click that queues video generation. Direct prompt/script mode bypasses the writer.
 - **Image-to-video references:** upload an image or short MP4, MOV, or WebM. Video input uses only its first frame to guide animation.
 - **Text-guided video editing:** select **Edit an MP4 with text** to use Wan 2.1 VACE 1.3B. It conditions on all frames up to the selected duration and regenerates the full clip from your edit instructions. This is a guided remix, not a timeline editor; the composition and details can change. VACE is optional and downloads on first use.
@@ -76,6 +77,8 @@ Durations longer than 5 seconds are experimental single-pass generations. They r
 | Video · optional | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | Image / video-first-frame reference to video, 480p | Sequential CPU offload; slow |
 | Video · optional | `Wan-AI/Wan2.1-I2V-14B-720P-Diffusers` | Image / video-first-frame reference to video, 720p | Sequential CPU offload; slow and memory intensive |
 | Video · optional | `Wan-AI/Wan2.1-VACE-1.3B-diffusers` | Text-guided full-frame video remix, 480p | Uses a short source clip; automatic model CPU offload when VRAM is tight |
+| Video · optional | `Lightricks/LTX-2.5-Diffusers` | Text-to-video, 480p/720p at 24 fps | Modular diffusers pipeline; ~10 GB VRAM recommended |
+| Video · optional | `MiniMaxAI/MiniMax-H3` | Text-to-video, 480p/720p at 24 fps | Modular diffusers pipeline; substantial system RAM recommended |
 | Script writer | Ollama `llama3.2:3b` | Idea/plot to script and diffusion prompt | Runs locally on CPU; configurable with `OLLAMA_MODEL` |
 
 The 1.3B model uses GPU-resident inference only when there is enough free VRAM for both weights and inference workspace. Otherwise, Diffusers keeps the active denoiser on the GPU and offloads inactive components to system RAM, leaving more VRAM for attention and activations. On a 16 GB card this component offload is expected; it does not move denoising onto the CPU. The 14B models use slower sequential layer offload into system RAM. The ETA is calculated from live denoising-step progress and should be treated as an estimate.

@@ -129,7 +129,11 @@ def _load_pipeline(model, path: Path, resolution: str, torch):
 
     from diffusers import AutoencoderKLWan, WanImageToVideoPipeline, WanPipeline, WanVACEPipeline
 
-    if model.task == "text-to-video":
+    if model.id == "ltx-video-2.5":
+        pipe = _load_ltx_pipeline(path, torch)
+    elif model.id == "minimax-h3":
+        pipe = _load_minimax_h3_pipeline(path, torch)
+    elif model.task == "text-to-video":
         pipe = WanPipeline.from_pretrained(path, torch_dtype=torch.bfloat16)
     elif model.task == "image-to-video":
         vae = AutoencoderKLWan.from_pretrained(
@@ -163,6 +167,64 @@ def _load_pipeline(model, path: Path, resolution: str, torch):
     return pipe
 
 
+def _load_ltx_pipeline(path: Path, torch):
+    """Load the Lightricks LTX-2.5 text-to-video pipeline.
+
+    LTX-2.5 is exposed in diffusers as a modular pipeline
+    (``ModularPipeline`` with ``ComponentsManager``), not as a plain
+    ``DiffusionPipeline`` or ``LTXPipeline``. The import is guarded because
+    the pinned diffusers release may predate LTX-2 / LTX-2.5 support.
+    """
+    try:
+        from diffusers import FlowMatchEulerDiscreteScheduler, ModularPipeline
+        from diffusers.modular_pipelines import ComponentsManager
+        from diffusers.modular_pipelines.ltx2.modular_blocks_ltx2 import (
+            LTX2AutoDecoderStep,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            "LTX-Video 2.5 (ltx-video-2.5) requires a diffusers release that "
+            "includes the LTX-2 modular pipeline. Upgrade diffusers (for "
+            "example ``pip install --upgrade diffusers``) and rebuild the "
+            "image before using this model."
+        ) from exc
+    logger.info("Loading LTX-2.5 modular pipeline from %s", path)
+    components = ComponentsManager()
+    pipe = ModularPipeline.from_pretrained(path, components_manager=components)
+    # Swap in the convolutional decode block before loading weights.
+    pipe._blocks.sub_blocks["decode"] = LTX2AutoDecoderStep()
+    pipe.load_components(torch_dtype=torch.bfloat16, subfolder={"transformer": "transformer_full"})
+    if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+        pipe.vae.enable_tiling()
+    pipe.update_components(
+        scheduler=FlowMatchEulerDiscreteScheduler.from_config(
+            pipe.scheduler.config, use_dynamic_shifting=True, shift_terminal=0.1
+        )
+    )
+    components.enable_auto_cpu_offload(memory_reserve_margin="32GB")
+    return pipe
+
+
+def _load_minimax_h3_pipeline(path: Path, torch):
+    """Load the MiniMax-H3 text-to-video pipeline.
+
+    MiniMax-H3 is integrated in diffusers only as a modular pipeline
+    (``MiniMaxH3ModularPipeline``), not as a plain ``DiffusionPipeline``. The
+    import is guarded because the pinned diffusers release may not include it.
+    """
+    try:
+        from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ModularPipeline
+    except ImportError as exc:
+        raise RuntimeError(
+            "MiniMax-H3 (minimax-h3) requires a diffusers release that includes "
+            "MiniMaxH3ModularPipeline. Upgrade diffusers and wire the MiniMax-H3 "
+            "blocks and schedulers in app/generation.py before generating with "
+            "this model."
+        ) from exc
+    logger.info("Loading MiniMax-H3 modular pipeline from %s", path)
+    return MiniMaxH3ModularPipeline.from_pretrained(path, torch_dtype=torch.bfloat16)
+
+
 def generate_video(
     job: dict,
     output_path: Path,
@@ -190,6 +252,8 @@ def generate_video(
         "height": settings_json["height"],
         "generator": generator,
     }
+    if model.id == "ltx-video-2.5":
+        arguments["frame_rate"] = settings_json.get("fps", model.fps)
     if on_progress is not None:
         def report_progress(_pipeline, step_index, _timestep, callback_kwargs):
             progress = min(99, round((step_index + 1) * 100 / steps))
